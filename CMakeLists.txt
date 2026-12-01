@@ -9,6 +9,10 @@
 cmake_minimum_required(VERSION 3.10.0)
 project(xeus-lean VERSION 0.1.0)
 
+# CMake 4 removed compatibility with cmake_minimum_required < 3.5, which
+# fetched dependencies (libzmq v4.3.5) still declare.  Older CMake ignores it.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

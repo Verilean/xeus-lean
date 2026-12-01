@@ -9,10 +9,13 @@ import Convert
 
 open Convert
 
+initialize failures : IO.Ref Nat ← IO.mkRef 0
+
 private def assertEq {α : Type} [BEq α] [Repr α] (label : String) (a b : α) : IO Unit := do
   if a == b then
     IO.println s!"  PASS: {label}"
   else
+    failures.modify (· + 1)
     IO.eprintln s!"  FAIL: {label}"
     IO.eprintln s!"    expected: {repr b}"
     IO.eprintln s!"    actual:   {repr a}"
@@ -89,5 +92,39 @@ unsafe def main : IO UInt32 := do
     assertEq "percent body has -- %% [markdown] marker"
       (decide ((s.splitOn "-- %% [markdown]\n").length > 1)) true
 
-  IO.println "=== Done ==="
-  return 0
+  -- 9. Static HTML: block structure of Markdown cells.
+  let html (src : String) : String := cellsToHtml (parseMarkdown src)
+  let has (label src frag : String) : IO Unit := do
+    let h := html src
+    if (h.splitOn frag).length > 1 then
+      IO.println s!"  PASS: {label}"
+    else
+      failures.modify (· + 1)
+      IO.eprintln s!"  FAIL: {label}\n    missing: {frag}"
+  let lacks (label src frag : String) : IO Unit := do
+    let h := html src
+    if (h.splitOn frag).length > 1 then
+      failures.modify (· + 1)
+      IO.eprintln s!"  FAIL: {label}\n    unexpected: {frag}"
+    else
+      IO.println s!"  PASS: {label}"
+  has "numbered list" "1. one\n   more\n2. two\n" "<ol>\n  <li>one more</li>\n  <li>two</li>\n</ol>"
+  has "numbered list start" "3. three\n4. four\n" "<ol start=\"3\">"
+  has "bullet continuation" "- a b\n  c d\n- e\n" "<li>a b c d</li>\n  <li>e</li>"
+  has "nested bullets" "- top\n  - sub\n" "<li>top<ul>\n  <li>sub</li>\n</ul>\n</li>"
+  has "numbered with fence" "1. run:\n\n   ```bash\n   echo hi\n   ```\n2. next\n"
+    "<pre><code class=\"language-bash\">echo hi\n</code></pre>"
+  has "quote with bare > and list" "> **S**\n>\n> - x\n>   y\n" "<blockquote>\n<p><strong>S</strong></p>\n<ul>\n  <li>x y</li>"
+  has "table escaped pipe" "| a | b |\n|---|---|\n| `x \\|\\| y` | z |\n" "<td><code>x || y</code></td><td>z</td>"
+  has "svg block passes through" "<svg a=\"1\">\n  <rect/>\n</svg>\n" "<svg a=\"1\">\n  <rect/>\n</svg>\n"
+  has "code inside bold" "**the `t` clock**\n" "<strong>the <code>t</code> clock</strong>"
+  has "hash line is a paragraph" "#190 is closed\n" "<p>#190 is closed</p>"
+  has "lone pipe is a paragraph" "|\n" "<p>|</p>"
+  has "mermaid fence" "```mermaid\nflowchart LR\n  a --> b\n```\n" "<pre class=\"mermaid\">\nflowchart LR\n  a --&gt; b\n</pre>"
+  has "mermaid script on the page" "```mermaid\nflowchart LR\n```\n" "mermaid.esm.min.mjs"
+  lacks "no mermaid script without a block" "Text.\n" "mermaid.esm.min.mjs"
+  lacks "year does not start a list" "Since\n2024. it ran\n" "<ol"
+
+  let n ← failures.get
+  IO.println s!"=== Done ({n} failures) ==="
+  return if n == 0 then 0 else 1
