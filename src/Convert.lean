@@ -413,11 +413,17 @@ to render the tutorial chapters cleanly. It covers:
   * fenced code blocks (already split out as separate cells, so
     here we only see *inline* ` ```text ` etc. that survived
     inside Markdown cells)
-  * bullet lists (`-` / `*`)
-  * blockquotes `>`
+  * bullet lists (`-` / `*`) and numbered lists (`1.`), with
+    continuation lines and nested blocks inside an item
+  * blockquotes `>` (bare `>` lines included), rendered recursively
+  * GitHub tables (`\|` is a literal `|` in a cell)
   * paragraphs (blank-line separated)
-  * inline `code`, **bold**, *italic*, [links](url)
-  * raw `<table>` / `<img>` passes through
+  * inline `code`, **bold**, *italic*, [links](url); markup nests
+    inside bold, italic and link text
+  * ```` ```mermaid ```` fences, drawn by mermaid.js (loaded only
+    on pages that have one)
+  * raw HTML blocks (`<svg>`, `<table>`, `<img>`, …) pass through up
+    to the next blank line
 
 Anything more exotic (footnotes, definition lists, …) falls
 through as a literal paragraph. The chapters under
@@ -469,7 +475,7 @@ where
         match after2 with
         | ')' :: tail2 =>
           let html := "<a href=\"" ++ escHtml (String.mk url) ++ "\">"
-            ++ escHtml (String.mk text) ++ "</a>"
+            ++ renderInline (String.mk text) ++ "</a>"
           (true, html, tail2)
         | _ => (false, "", rest)
       | _ => (false, "", rest)
@@ -480,14 +486,14 @@ where
         let (inner, after) := splitDoubleStar tail
         match after with
         | some tail2 =>
-          (true, "<strong>" ++ escHtml (String.mk inner) ++ "</strong>", tail2)
+          (true, "<strong>" ++ renderInline (String.mk inner) ++ "</strong>", tail2)
         | none => (false, "", rest)
       | _ =>
         -- italic *...*
         let (inner, after) := rest.span (· ≠ '*')
         match after with
         | '*' :: tail =>
-          (true, "<em>" ++ escHtml (String.mk inner) ++ "</em>", tail)
+          (true, "<em>" ++ renderInline (String.mk inner) ++ "</em>", tail)
         | _ => (false, "", rest)
     else
       (false, "", rest)
@@ -500,56 +506,167 @@ where
       let (inner, after) := splitDoubleStar rest
       (c :: inner, after)
 
-/-- Render a Markdown cell body to HTML.  Operates block-by-block. -/
-private def renderMarkdownBlock (lines : Array String) : String := Id.run do
+/-- ATX heading levels the renderer knows (`# ` .. `#### `). -/
+private def headingLevel? (t : String) : Option Nat :=
+  if t.startsWith "# " then some 1
+  else if t.startsWith "## " then some 2
+  else if t.startsWith "### " then some 3
+  else if t.startsWith "#### " then some 4
+  else none
+
+/-- Bullet item `- x` / `* x`: the text after the marker. -/
+private def bulletItem? (t : String) : Option String :=
+  if t.startsWith "- " || t.startsWith "* " then some (t.drop 2).toString else none
+
+/-- Ordered item `12. x`: the number, the marker width and the text. -/
+private def orderedItem? (t : String) : Option (Nat × Nat × String) :=
+  let ds := t.toList.takeWhile Char.isDigit
+  if ds.isEmpty || ds.length > 9 then none else
+  match t.toList.drop ds.length with
+  | '.' :: ' ' :: rest => some ((String.ofList ds).toNat!, ds.length + 2, String.ofList rest)
+  | _ => none
+
+/-- List marker of either kind: (ordered?, start number, marker width, text). -/
+private def listItem? (t : String) : Option (Bool × Nat × Nat × String) :=
+  match bulletItem? t with
+  | some x => some (false, 1, 2, x)
+  | none => (orderedItem? t).map fun (k, w, x) => (true, k, w, x)
+
+private def leadingSpaces (s : String) : Nat :=
+  (s.toList.takeWhile (· == ' ')).length
+
+/-- Raw HTML block start: `<tag`, `</tag` or `<!--`. -/
+private def isHtmlStart (t : String) : Bool :=
+  match t.toList with
+  | '<' :: c :: _ => c.isAlpha || c == '/' || c == '!'
+  | _ => false
+
+private def isFence (t : String) : Bool := t.startsWith "```"
+
+private def isQuote (t : String) : Bool := t.startsWith ">"
+
+/-- A line that ends a paragraph.  As in CommonMark, an ordered item
+    interrupts a paragraph only when it starts at 1, so a wrapped line
+    such as `2024. was …` stays in the paragraph. -/
+private def interruptsParagraph (t : String) : Bool :=
+  (headingLevel? t).isSome || isFence t || (bulletItem? t).isSome ||
+  (match orderedItem? t with | some (1, _, _) => true | _ => false) ||
+  isQuote t || t.startsWith "|" || isHtmlStart t
+
+/-- Split a table row on unescaped `|`; `\|` becomes a literal `|`
+    (GitHub tables need `\|` even inside a code span). -/
+private def splitRow (s : String) : Array String :=
+  let t := s.trimAscii.toString
+  let t := if t.startsWith "|" then (t.drop 1).toString else t
+  let t := if t.endsWith "|" && !t.endsWith "\\|" then (t.dropEnd 1).toString else t
+  go t.toList "" #[]
+where
+  go : List Char → String → Array String → Array String
+    | [], cur, acc => acc.push cur.trimAscii.toString
+    | '\\' :: '|' :: rest, cur, acc => go rest (cur.push '|') acc
+    | '|' :: rest, cur, acc => go rest "" (acc.push cur.trimAscii.toString)
+    | c :: rest, cur, acc => go rest (cur.push c) acc
+
+/-- Remove up to `k` leading spaces. -/
+private def dedent (k : Nat) (s : String) : String :=
+  (s.drop (min k (leadingSpaces s))).toString
+
+/-- Render a Markdown cell body to HTML.  Operates block-by-block;
+    list items and blockquotes are rendered recursively, so they may
+    hold paragraphs, nested lists and fences.  Every branch consumes at
+    least one line. -/
+private partial def renderMarkdownBlock (lines : Array String) : String := Id.run do
   let n := lines.size
   let mut i := 0
   let mut out := ""
   while i < n do
     let line := lines[i]!
     let trimmed := line.trimAsciiStart.toString
-    if line.isEmpty then
+    if trimmed.isEmpty then
       i := i + 1
-    else if trimmed.startsWith "# " then
-      out := out ++ "<h1>" ++ renderInline (trimmed.drop 2).toString ++ "</h1>\n"
+    else if let some lvl := headingLevel? trimmed then
+      out := out ++ s!"<h{lvl}>" ++ renderInline (trimmed.drop (lvl + 1)).toString ++ s!"</h{lvl}>\n"
       i := i + 1
-    else if trimmed.startsWith "## " then
-      out := out ++ "<h2>" ++ renderInline (trimmed.drop 3).toString ++ "</h2>\n"
-      i := i + 1
-    else if trimmed.startsWith "### " then
-      out := out ++ "<h3>" ++ renderInline (trimmed.drop 4).toString ++ "</h3>\n"
-      i := i + 1
-    else if trimmed.startsWith "#### " then
-      out := out ++ "<h4>" ++ renderInline (trimmed.drop 5).toString ++ "</h4>\n"
-      i := i + 1
-    else if trimmed.startsWith "```" then
+    else if isFence trimmed then
       -- Inline fenced block (kept inside the Markdown cell — these
       -- are illustrative `text` / `bash` / `verilog` etc. spans).
       let tag := (trimmed.drop 3).trimAscii.toString
+      let ind := leadingSpaces line
       let mut body := ""
       i := i + 1
-      while i < n && !(lines[i]!.trimAsciiStart.toString.startsWith "```") do
-        body := body ++ escHtml lines[i]! ++ "\n"
+      while i < n && !isFence lines[i]!.trimAsciiStart.toString do
+        body := body ++ escHtml (dedent ind lines[i]!) ++ "\n"
         i := i + 1
       if i < n then i := i + 1  -- skip closing fence
-      let cls := if tag.isEmpty then "" else " class=\"language-" ++ escHtml tag ++ "\""
-      out := out ++ "<pre><code" ++ cls ++ ">" ++ body ++ "</code></pre>\n"
-    else if trimmed.startsWith "- " || trimmed.startsWith "* " then
-      out := out ++ "<ul>\n"
-      while i < n &&
-            (lines[i]!.trimAsciiStart.toString.startsWith "- " ||
-             lines[i]!.trimAsciiStart.toString.startsWith "* ") do
-        let item := (lines[i]!.trimAsciiStart.toString.drop 2).toString
-        out := out ++ "  <li>" ++ renderInline item ++ "</li>\n"
+      if tag == "mermaid" then
+        -- drawn in the browser by mermaid.js (see `mermaidScript`)
+        out := out ++ "<pre class=\"mermaid\">\n" ++ body ++ "</pre>\n"
+      else
+        let cls := if tag.isEmpty then "" else " class=\"language-" ++ escHtml tag ++ "\""
+        out := out ++ "<pre><code" ++ cls ++ ">" ++ body ++ "</code></pre>\n"
+    else if let some (ordered, start, _, _) := listItem? trimmed then
+      -- A list: each item is its first line plus the lines that belong
+      -- to it (indented at least to the item's text, or lazy
+      -- continuation lines of its paragraph), rendered recursively.
+      let base := leadingSpaces line
+      let mut items : Array (Nat × Array String) := #[]  -- (content column, lines)
+      let mut lastBlank := false
+      while i < n do
+        let l := lines[i]!
+        let t := l.trimAsciiStart.toString
+        let ind := leadingSpaces l
+        let sameKind := match listItem? t with
+          | some (o, _, _, _) => o == ordered && ind < base + 2
+          | none => false
+        if sameKind then
+          let (_, _, w, x) := (listItem? t).get!
+          items := items.push (ind + w, #[x])
+          lastBlank := false
+          i := i + 1
+        else if t.isEmpty then
+          -- keep going only if the list or the item continues after it
+          let mut j := i + 1
+          while j < n && lines[j]!.trimAsciiStart.toString.isEmpty do j := j + 1
+          if j < n then
+            let tj := lines[j]!.trimAsciiStart.toString
+            let indj := leadingSpaces lines[j]!
+            let more := match listItem? tj with
+              | some (o, _, _, _) => (o == ordered && indj < base + 2) || indj ≥ base + 2
+              | none => indj ≥ base + 2
+            if more then
+              items := items.modify (items.size - 1) fun (c, ls) => (c, ls.push "")
+              lastBlank := true
+              i := i + 1
+            else break
+          else break
+        else if ind ≥ base + 2 || (!lastBlank && !interruptsParagraph t) then
+          items := items.modify (items.size - 1) fun (c, ls) => (c, ls.push l)
+          lastBlank := false
+          i := i + 1
+        else break
+      let tag := if ordered then "ol" else "ul"
+      let startAttr := if ordered && start != 1 then s!" start=\"{start}\"" else ""
+      out := out ++ s!"<{tag}{startAttr}>\n"
+      for (col, it) in items do
+        let html := renderMarkdownBlock (#[it[0]!] ++ (it.extract 1 it.size).map (dedent col))
+        -- an item without blank lines is tight: its leading paragraph
+        -- loses the <p> (so `- top` + nested list reads as one item)
+        let inner := match html.splitOn "</p>\n" with
+          | first :: rest =>
+            if !it.contains "" && first.startsWith "<p>" then
+              (first.drop 3).toString ++ "</p>\n".intercalate rest
+            else html
+          | [] => html
+        out := out ++ "  <li>" ++ inner ++ "</li>\n"
+      out := out ++ s!"</{tag}>\n"
+    else if isQuote trimmed then
+      -- Blockquote: strip `> ` (or a bare `>`) and render the inside.
+      let mut inner : Array String := #[]
+      while i < n && isQuote lines[i]!.trimAsciiStart.toString do
+        let t := lines[i]!.trimAsciiStart.toString
+        inner := inner.push (if t.startsWith "> " then (t.drop 2).toString else (t.drop 1).toString)
         i := i + 1
-      out := out ++ "</ul>\n"
-    else if trimmed.startsWith "> " then
-      out := out ++ "<blockquote>\n"
-      while i < n && lines[i]!.trimAsciiStart.toString.startsWith "> " do
-        let item := (lines[i]!.trimAsciiStart.toString.drop 2).toString
-        out := out ++ renderInline item ++ "<br>\n"
-        i := i + 1
-      out := out ++ "</blockquote>\n"
+      out := out ++ "<blockquote>\n" ++ renderMarkdownBlock inner ++ "</blockquote>\n"
     else if trimmed.startsWith "|" && i + 1 < n
             && lines[i+1]!.trimAsciiStart.toString.startsWith "|"
             && (lines[i+1]!.trimAsciiStart.toString.contains '-') then
@@ -558,11 +675,6 @@ private def renderMarkdownBlock (lines : Array String) : String := Id.run do
       --   |----|----|
       --   | a  | b  |
       -- Second row is the separator (cells of dashes / colons).
-      let splitRow (s : String) : Array String :=
-        let t := s.trimAsciiStart.toString
-        let t := if t.startsWith "|" then (t.drop 1).toString else t
-        let t := if t.endsWith "|" then (t.dropEnd 1).toString else t
-        (t.splitOn "|").toArray.map fun c => c.trimAscii.toString
       out := out ++ "<table>\n<thead><tr>"
       for h in splitRow lines[i]! do
         out := out ++ "<th>" ++ renderInline h ++ "</th>"
@@ -576,23 +688,20 @@ private def renderMarkdownBlock (lines : Array String) : String := Id.run do
         out := out ++ "</tr>\n"
         i := i + 1
       out := out ++ "</tbody></table>\n"
-    else if trimmed.startsWith "<" then
-      -- Raw HTML: pass through untouched (covers images
-      -- written inline).
-      out := out ++ line ++ "\n"
-      i := i + 1
+    else if isHtmlStart trimmed then
+      -- Raw HTML block (e.g. an inline <svg> or <img>): pass every
+      -- line through untouched up to the next blank line.
+      while i < n && !lines[i]!.trimAscii.toString.isEmpty do
+        out := out ++ lines[i]! ++ "\n"
+        i := i + 1
     else
-      -- Paragraph: gather consecutive non-blank lines.
-      let mut para := ""
-      while i < n && !lines[i]!.isEmpty
-            && !lines[i]!.trimAsciiStart.toString.startsWith "#"
-            && !lines[i]!.trimAsciiStart.toString.startsWith "```"
-            && !lines[i]!.trimAsciiStart.toString.startsWith "- "
-            && !lines[i]!.trimAsciiStart.toString.startsWith "* "
-            && !lines[i]!.trimAsciiStart.toString.startsWith "> "
-            && !lines[i]!.trimAsciiStart.toString.startsWith "|" do
-        let sep := if para.isEmpty then "" else " "
-        para := para ++ sep ++ lines[i]!
+      -- Paragraph: the first line, then following lines up to a blank
+      -- line or a line that starts another block.
+      let mut para := trimmed
+      i := i + 1
+      while i < n && !lines[i]!.trimAscii.toString.isEmpty
+            && !interruptsParagraph lines[i]!.trimAsciiStart.toString do
+        para := para ++ " " ++ lines[i]!.trimAsciiStart.toString
         i := i + 1
       out := out ++ "<p>" ++ renderInline para ++ "</p>\n"
   pure out
@@ -724,6 +833,12 @@ private def htmlHead (title : String) (relRoot : String) : String :=
   "</head><body>\n"
 
 private def htmlFoot : String := "</body></html>\n"
+
+/-- Loads mermaid.js; added only to pages with a ```` ```mermaid ```` block. -/
+private def mermaidScript : String :=
+  "<script type=\"module\">import mermaid from " ++
+  "'https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs';" ++
+  "mermaid.initialize({startOnLoad:true});</script>\n"
 
 /-- Render the sidebar nav (left column).  Highlights `current`.
 
@@ -899,7 +1014,8 @@ def cellsToHtml (cells : Array Cell)
   let inner :=
     if sidebar.isEmpty then content
     else "<div class=\"layout\">\n" ++ sidebar ++ content ++ "</div>\n"
-  htmlHead actualTitle relRoot ++ inner ++ htmlFoot
+  let mermaid := if (body.splitOn "<pre class=\"mermaid\">").length > 1 then mermaidScript else ""
+  htmlHead actualTitle relRoot ++ inner ++ mermaid ++ htmlFoot
 
 /-- Site index page (the home page).  Lays out a sidebar (same
     one used on every chapter) plus a welcome panel on the right
